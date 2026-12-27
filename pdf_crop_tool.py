@@ -202,6 +202,19 @@ def _detect_bbox_paper(gray):
         if xb2:
             xb = xb2
 
+    # 只认到单边（例如一方框线印得极淡）时，用另一轴的框线加上框内墨迹补出缺的那一维。
+    # 阈值取 2%：版框内的字列远高于此，而贴边的淡污迹、扫描虚边通常不到 1%
+    if yb is None:
+        yb = _axis_bounds(core.mean(axis=1), ch * 0.4, row_ratios)
+    if xb is None and yb:
+        cols = np.where(core[yb[0]:yb[1], :].mean(axis=0) > 0.02)[0]
+        if len(cols):
+            xb = (int(cols.min()), int(cols.max()) + 1)
+    if yb is None and xb:
+        rows = np.where(core[:, xb[0]:xb[1]].mean(axis=1) > 0.02)[0]
+        if len(rows):
+            yb = (int(rows.min()), int(rows.max()) + 1)
+
     if xb and yb:
         bx0, by0 = rx0 + xb[0], ry0 + yb[0]
         bx1, by1 = rx0 + xb[1], ry0 + yb[1]
@@ -241,14 +254,24 @@ def _paper_color(im, gray, thr):
     return tuple(int(v) for v in np.median(arr[mask], axis=0))
 
 
-def _mask_outside(im, box, fill):
-    """把 box 以外的区域涂成 fill（裁边时避免把扫描黑边带进来）。"""
+def _mask_outside(im, box, fill, thr=None):
+    """把 box 以外的区域涂成 fill（裁边时避免把扫描黑边带进来）。
+
+    thr 给定时只涂「暗于 thr」的像素，保留纸面纹理与色差，不会把留白刷成一块死色。
+    """
     x0, y0, x1, y1 = box
     arr = np.array(im).copy()
-    arr[:max(0, y0)] = fill
-    arr[min(arr.shape[0], y1):] = fill
-    arr[:, :max(0, x0)] = fill
-    arr[:, min(arr.shape[1], x1):] = fill
+    h, w = arr.shape[:2]
+    out = np.zeros((h, w), bool)
+    out[:max(0, y0)] = True
+    out[min(h, y1):] = True
+    out[:, :max(0, x0)] = True
+    out[:, min(w, x1):] = True
+    if thr is not None:
+        gray = np.array(im.convert("L"))
+        out &= gray < thr
+    if out.any():
+        arr[out] = fill
     return Image.fromarray(arr)
 
 
@@ -301,12 +324,22 @@ def process_pdf(src_path, dst_path, margins_mm, enhance=False,
             mr = right_mm / 25.4 * dpi
             mb = bottom_mm / 25.4 * dpi
             ml = left_mm / 25.4 * dpi
-            x0 = max(0, int(bx0 - ml))
-            y0 = max(0, int(by0 - mt))
-            x1 = min(w, int(bx1 + mr))
-            y1 = min(h, int(by1 + mb))
+            if mode == "paper" and not (
+                    (bx1 - bx0) >= w * 0.97 and (by1 - by0) >= h * 0.97):
+                # 古籍页常常一侧本就没有纸边，硬夹在原图内会吞掉留白、把扫描黑边留下；
+                # 允许超出画布，由 _crop_padded 用纸色补齐。
+                # 检测框几乎等于整页时（没识别出内容）仍按原样，不额外扩边
+                x0 = int(bx0 - ml)
+                y0 = int(by0 - mt)
+                x1 = int(bx1 + mr)
+                y1 = int(by1 + mb)
+            else:
+                x0 = max(0, int(bx0 - ml))
+                y0 = max(0, int(by0 - mt))
+                x1 = min(w, int(bx1 + mr))
+                y1 = min(h, int(by1 + mb))
         plans.append({"box": (x0, y0, x1, y1), "size": (w, h), "dpi": dpi,
-                      "paper_box": paper_box})
+                      "paper_box": paper_box, "bbox": bbox})
         if on_progress:
             on_progress(index + 1, total, f"检测 {index + 1} / {total} 页")
 
@@ -323,20 +356,29 @@ def process_pdf(src_path, dst_path, margins_mm, enhance=False,
         x0, y0, x1, y1 = plan["box"]
 
         # 古籍模式：纸面以外（扫描黑边）一律抹成纸色，避免裁进来
+        crop_fill = None
         if plan.get("paper_box"):
             gray = np.array(im.convert("L"))
             t, paper = _otsu_and_paper(gray)
             fill = _paper_color(im, gray, (t + paper) / 2.0)
             im = _mask_outside(im, plan["paper_box"], fill)
+            # 留白区（版框之外）只抹暗像素：扫描黑边、纸边阴影常落在这一圈，
+            # 版框本身贴着 bbox，不会被碰到
+            if plan.get("bbox"):
+                im = _mask_outside(im, plan["bbox"], fill,
+                                   thr=max(0.0, paper - 25.0))
+            crop_fill = fill
 
         if target_pt:
             tw = max(1, int(round(target_pt[0] / 72.0 * dpi)))
             th = max(1, int(round(target_pt[1] / 72.0 * dpi)))
             cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
             crop = _crop_padded(im, int(round(cx - tw / 2.0)),
-                                int(round(cy - th / 2.0)), tw, th, _edge_color(im))
+                                int(round(cy - th / 2.0)), tw, th,
+                                crop_fill or _edge_color(im))
         else:
-            crop = _crop_padded(im, x0, y0, x1 - x0, y1 - y0, _edge_color(im))
+            crop = _crop_padded(im, x0, y0, x1 - x0, y1 - y0,
+                                crop_fill or _edge_color(im))
 
         if enhance:
             crop = ImageOps.autocontrast(crop, cutoff=1)
